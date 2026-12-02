@@ -7,6 +7,7 @@ Dự án Machine Learning dự đoán giá căn hộ chung cư tại TP.HCM.
 - Dự đoán giá **Căn hộ chung cư** tại 16 quận/huyện TP.HCM
 - Model: **XGBoost / LightGBM / RandomForest** với 5-fold Cross-Validation
 - Tự động chọn thuật toán tốt nhất qua CV
+- So sánh tự động **có/không PCA** (Pipeline `StandardScaler → PCA → model`), giữ phương án tốt hơn
 - Feature engineering: diện tích/phòng, tỷ lệ tầng, phí quản lý × diện tích
 - Sai số trung bình (MAPE): **~15-20%** so với giá thực tế
 
@@ -115,7 +116,7 @@ npm install
 ### 1. Train model
 
 ```bash
-# Train với feature engineering + hyperparameter tuning (khuyên dùng)
+# Train với feature engineering + hyperparameter tuning + so sánh PCA (khuyên dùng)
 python train_improved.py
 
 # Train cơ bản (CV + Model Comparison)
@@ -124,6 +125,11 @@ python train_advanced.py
 # Đánh giá sai số
 python evaluate_models.py
 ```
+
+**PCA:** `train_improved.py` tự động đánh giá 2 phương án cho mỗi model: `raw` (không PCA) và `pca`
+(`StandardScaler → PCA(0.95 variance) → model`) bằng 5-fold CV, sau đó tinh chỉnh và chọn phương án
+tốt nhất. PCA được fit bên trong Pipeline nên không bị data leakage; model lưu kèm `use_pca` và
+`pca_components` trong file `.pkl`.
 
 ### 2. Chạy Web App
 

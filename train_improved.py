@@ -2,6 +2,7 @@
 Train Improved - Feature Engineering + Hyperparameter Tuning
 Muc tieu: Giam MAPE xuong duoi 10%
 """
+import os
 import sys
 import io
 if sys.stdout.encoding != 'utf-8':
@@ -11,10 +12,13 @@ import pandas as pd
 import numpy as np
 import joblib
 from pathlib import Path
-from sklearn.model_selection import cross_val_score, train_test_split, RandomizedSearchCV
+from sklearn.model_selection import cross_validate, train_test_split, RandomizedSearchCV
 from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor, StackingRegressor
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, r2_score, mean_squared_error
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
 from xgboost import XGBRegressor
 from lightgbm import LGBMRegressor
 from scipy.stats import randint, uniform
@@ -28,6 +32,12 @@ from constants import (
 TYPE_CONFIG = {
     "Can ho chung cu": {"csv": DATA_DIR / "can_ho_chung_cu.csv", "model_key": "can_ho"},
 }
+
+# PCA: so sanh model co/khong PCA, giu lai phuong an tot hon
+PCA_VARIANCE = 0.95
+
+# So vong tuning (co the giam qua bien moi truong de test nhanh)
+TUNING_ITERATIONS = int(os.environ.get("TRAIN_TUNING_ITERATIONS", "50"))
 
 
 def encode_data(df, house_type_name):
@@ -104,6 +114,31 @@ def get_models():
     }
 
 
+def build_pipeline(model, use_pca, pca_variance=PCA_VARIANCE):
+    """Boc model trong Pipeline. PCA phai nam trong Pipeline de fit tren train-only."""
+    if not use_pca:
+        return model
+    return Pipeline([
+        ('scaler', StandardScaler()),
+        ('pca', PCA(n_components=pca_variance, random_state=42)),
+        ('model', model),
+    ])
+
+
+def prefix_params(params, use_pca):
+    """Doi ten tham so cho dung voi Pipeline (model__...)."""
+    if not use_pca:
+        return params
+    return {f"model__{key}": value for key, value in params.items()}
+
+
+def get_final_estimator(model):
+    """Lay estimator cuoi cung trong Pipeline (hoac chinh model neu khong co PCA)."""
+    if isinstance(model, Pipeline):
+        return model.steps[-1][1]
+    return model
+
+
 def train_and_compare(house_type_name, config):
     csv_path = config["csv"]
     model_key = config["model_key"]
@@ -138,51 +173,71 @@ def train_and_compare(house_type_name, config):
     y = np.log1p(df_clean['gia'].values)
 
     models = get_models()
+    variants = [("raw", False), ("pca", True)]
     results = {}
 
-    print(f"\n  --- Baseline (5-fold CV) ---")
-    for name, model in models.items():
-        scores = cross_val_score(model, X, y, cv=5, scoring='r2', n_jobs=-1)
-        rmse_scores = -cross_val_score(model, X, y, cv=5, scoring='neg_root_mean_squared_error', n_jobs=-1)
-        results[name] = {
-            'r2_mean': scores.mean(),
-            'r2_std': scores.std(),
-            'rmse_mean': rmse_scores.mean(),
-            'rmse_std': rmse_scores.std(),
-        }
-        print(f"    {name:12s} | R2: {scores.mean():.4f} | RMSE: {rmse_scores.mean():.4f}")
+    print(f"\n  --- Baseline (5-fold CV): raw vs PCA ---")
+    for variant_name, use_pca in variants:
+        for name, base_model in models.items():
+            pipeline = build_pipeline(base_model, use_pca)
+            cv_scores = cross_validate(
+                pipeline, X, y, cv=5, n_jobs=-1,
+                scoring={'r2': 'r2', 'rmse': 'neg_root_mean_squared_error'},
+            )
+            scores = cv_scores['test_r2']
+            rmse_scores = -cv_scores['test_rmse']
+            results[(name, variant_name)] = {
+                'r2_mean': scores.mean(),
+                'r2_std': scores.std(),
+                'rmse_mean': rmse_scores.mean(),
+                'rmse_std': rmse_scores.std(),
+            }
+            print(f"    {name:12s} [{variant_name:3s}] | R2: {scores.mean():.4f} | RMSE: {rmse_scores.mean():.4f}")
 
-    # Chon model tot nhat baseline
-    best_baseline = max(results, key=lambda k: results[k]['r2_mean'])
-    print(f"    >>> Best baseline: {best_baseline}")
+    # Chon model tot nhat cho moi phuong an preprocessing
+    best_per_variant = {}
+    for variant_name, _ in variants:
+        best_key = max(
+            (key for key in results if key[1] == variant_name),
+            key=lambda key: results[key]['r2_mean'],
+        )
+        best_per_variant[variant_name] = best_key
+        print(f"    >>> Best {variant_name}: {best_key[0]} (R2 = {results[best_key]['r2_mean']:.4f})")
 
-    # Hyperparameter tuning
-    print(f"\n  --- Hyperparameter Tuning (50 iterations) ---")
+    # Hyperparameter tuning cho model tot nhat cua tung phuong an
+    print(f"\n  --- Hyperparameter Tuning ({TUNING_ITERATIONS} iterations) ---")
     best_score = -999
     best_model = None
     best_name = None
+    best_variant = None
+    best_use_pca = False
 
-    for name, base_model in models.items():
-        param_dist = get_param_distributions(name)
+    for variant_name, use_pca in variants:
+        name = best_per_variant[variant_name][0]
+        base_model = models[name]
+        param_dist = prefix_params(get_param_distributions(name), use_pca)
         if not param_dist:
             continue
 
+        pipeline = build_pipeline(base_model, use_pca)
         search = RandomizedSearchCV(
-            base_model, param_dist,
-            n_iter=50, cv=5, scoring='r2',
+            pipeline, param_dist,
+            n_iter=TUNING_ITERATIONS, cv=5, scoring='r2',
             random_state=42, n_jobs=-1, error_score='raise'
         )
         search.fit(X, y)
 
         score = search.best_score_
-        print(f"    {name:12s} | Best R2: {score:.4f} | Params: {list(search.best_params_.keys())}")
+        print(f"    {name:12s} [{variant_name:3s}] | Best R2: {score:.4f}")
 
         if score > best_score:
             best_score = score
             best_model = search.best_estimator_
             best_name = name
+            best_variant = variant_name
+            best_use_pca = use_pca
 
-    print(f"    >>> Best tuned: {best_name} (R2 = {best_score:.4f})")
+    print(f"    >>> Best tuned: {best_name} [{best_variant}] (R2 = {best_score:.4f})")
 
     # Final evaluation
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
@@ -209,20 +264,41 @@ def train_and_compare(house_type_name, config):
     print(f"    Sai < 15%: {under15:.1f}%")
     print(f"    Sai < 20%: {under20:.1f}%")
 
-    # Feature importance
-    importances = best_model.feature_importances_
-    feat_imp = sorted(zip(available_features, importances), key=lambda x: x[1], reverse=True)
-    print(f"\n  --- Top 10 Features ---")
-    for fname, imp in feat_imp[:10]:
-        print(f"    {fname:35s} {imp:.4f}")
+    # Feature importance / thong tin PCA
+    final_estimator = get_final_estimator(best_model)
+    pca_components = 0
+
+    if best_use_pca:
+        pca = best_model.named_steps['pca']
+        pca_components = int(pca.n_components_)
+        explained = float(np.sum(pca.explained_variance_ratio_) * 100)
+        print(f"\n  --- PCA: {pca_components} components ({explained:.1f}% variance) ---")
+
+    if hasattr(final_estimator, 'feature_importances_'):
+        importances = final_estimator.feature_importances_
+        if best_use_pca:
+            names = [f"PC{i + 1}" for i in range(len(importances))]
+            title = "Top 10 Components"
+        else:
+            names = available_features
+            title = "Top 10 Features"
+        feat_imp = sorted(zip(names, importances), key=lambda item: item[1], reverse=True)
+        print(f"\n  --- {title} ---")
+        for fname, imp in feat_imp[:10]:
+            print(f"    {fname:35s} {imp:.4f}")
+    else:
+        print("\n  (Feature importance khong kha dung cho model nay)")
 
     # Save
+    model_name = f"{best_name}{' + PCA' if best_use_pca else ''}"
     model_path = MODEL_DIR / f"{model_key}_model.pkl"
     joblib.dump({
         'model': best_model,
         'feature_names': available_features,
         'house_type': house_type_name,
-        'model_name': best_name,
+        'model_name': model_name,
+        'use_pca': bool(best_use_pca),
+        'pca_components': pca_components,
         'cv_r2': best_score,
         'test_r2': r2,
         'test_mape': mape,
@@ -232,6 +308,9 @@ def train_and_compare(house_type_name, config):
     return {
         'type': house_type_name,
         'best_model': best_name,
+        'model_name': model_name,
+        'use_pca': bool(best_use_pca),
+        'pca_components': pca_components,
         'n_features': len(available_features),
         'cv_r2': best_score,
         'test_r2': r2,
@@ -261,11 +340,12 @@ def main():
     print(f"\n{'='*90}")
     print(f"  TONG KET - SAU KHI CAI THIEN")
     print(f"{'='*90}")
-    print(f"  {'Loai nha':<16s} {'Model':<12s} {'Feat':>4s} {'MAE':>7s} {'RMSE':>7s} {'R2':>7s} {'MAPE':>6s} {'<10%':>6s} {'<15%':>6s} {'<20%':>6s}")
-    print(f"  {'-'*86}")
+    print(f"  {'Loai nha':<16s} {'Model':<18s} {'PCA':<4s} {'Feat':>4s} {'MAE':>7s} {'RMSE':>7s} {'R2':>7s} {'MAPE':>6s} {'<10%':>6s} {'<15%':>6s} {'<20%':>6s}")
+    print(f"  {'-'*96}")
     for r in all_results:
-        print(f"  {r['type']:<16s} {r['best_model']:<12s} {r['n_features']:>4d} {r['test_mae']:>7.2f} {r['test_rmse']:>7.2f} {r['test_r2']:>7.4f} {r['test_mape']:>5.1f}% {r['under10']:>5.1f}% {r['under15']:>5.1f}% {r['under20']:>5.1f}%")
-    print(f"  {'-'*86}")
+        pca_label = f"{r['pca_components']}c" if r['use_pca'] else "no"
+        print(f"  {r['type']:<16s} {r['model_name']:<18s} {pca_label:<4s} {r['n_features']:>4d} {r['test_mae']:>7.2f} {r['test_rmse']:>7.2f} {r['test_r2']:>7.4f} {r['test_mape']:>5.1f}% {r['under10']:>5.1f}% {r['under15']:>5.1f}% {r['under20']:>5.1f}%")
+    print(f"  {'-'*96}")
 
     avg_mae = np.mean([r['test_mae'] for r in all_results])
     avg_rmse = np.mean([r['test_rmse'] for r in all_results])
@@ -274,7 +354,7 @@ def main():
     avg_u10 = np.mean([r['under10'] for r in all_results])
     avg_u15 = np.mean([r['under15'] for r in all_results])
     avg_u20 = np.mean([r['under20'] for r in all_results])
-    print(f"  {'TRUNG BINH':<16s} {'':<12s} {'':>4s} {avg_mae:>7.2f} {avg_rmse:>7.2f} {avg_r2:>7.4f} {avg_mape:>5.1f}% {avg_u10:>5.1f}% {avg_u15:>5.1f}% {avg_u20:>5.1f}%")
+    print(f"  {'TRUNG BINH':<16s} {'':<18s} {'':<4s} {'':>4s} {avg_mae:>7.2f} {avg_rmse:>7.2f} {avg_r2:>7.4f} {avg_mape:>5.1f}% {avg_u10:>5.1f}% {avg_u15:>5.1f}% {avg_u20:>5.1f}%")
 
 
 if __name__ == "__main__":

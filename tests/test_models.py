@@ -20,6 +20,9 @@ from constants import (
     MODEL_DIR, TYPE_FEATURES, DU_AN_CAN_HO, WARDS
 )
 from train_advanced import encode_data, get_models, TYPE_CONFIG
+from train_improved import build_pipeline, prefix_params, get_final_estimator
+from sklearn.pipeline import Pipeline
+from sklearn.linear_model import Ridge
 
 
 class TestConstants(unittest.TestCase):
@@ -89,6 +92,39 @@ class TestPreprocessing(unittest.TestCase):
         self.assertIn("RandomForest", models)
         self.assertIn("XGBoost", models)
         self.assertIn("LightGBM", models)
+
+
+class TestPCA(unittest.TestCase):
+    """Test PCA pipeline helpers"""
+
+    def test_build_pipeline_without_pca_returns_estimator(self):
+        model = Ridge()
+        self.assertIs(build_pipeline(model, False), model)
+
+    def test_build_pipeline_with_pca_has_expected_steps(self):
+        pipeline = build_pipeline(Ridge(), True)
+        self.assertIsInstance(pipeline, Pipeline)
+        self.assertEqual([step[0] for step in pipeline.steps], ["scaler", "pca", "model"])
+
+    def test_prefix_params_with_pca(self):
+        params = {"alpha": 1.0}
+        self.assertEqual(prefix_params(params, True), {"model__alpha": 1.0})
+        self.assertEqual(prefix_params(params, False), {"alpha": 1.0})
+
+    def test_get_final_estimator(self):
+        model = Ridge()
+        self.assertIs(get_final_estimator(model), model)
+        pipeline = build_pipeline(Ridge(), True)
+        self.assertIs(get_final_estimator(pipeline), pipeline.steps[-1][1])
+
+    def test_pca_pipeline_can_fit_predict(self):
+        rng = np.random.RandomState(0)
+        X = rng.rand(50, 6)
+        y = rng.rand(50)
+        pipeline = build_pipeline(Ridge(), True)
+        pipeline.fit(X, y)
+        predictions = pipeline.predict(X[:3])
+        self.assertEqual(len(predictions), 3)
 
 
 class TestModelFiles(unittest.TestCase):
