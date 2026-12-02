@@ -75,22 +75,30 @@ function startPredictServer() {
     });
 
     predictServerProcess.on('close', (code) => {
-        predictRestartCount++;
-        if (predictRestartCount >= MAX_PREDICT_RESTARTS) {
-            console.error(`Predict server crashed ${MAX_PREDICT_RESTARTS} times. Giving up.`);
-            predictServerProcess = null;
-            predictServerReady = false;
-            return;
-        }
-        console.error(`Predict server exited with code ${code}. Restarting (${predictRestartCount}/${MAX_PREDICT_RESTARTS}) in 3s...`);
         predictServerProcess = null;
-        predictServerReady = false;
-        setTimeout(startPredictServer, 3000);
+        // Co the da co predict server khac dang chay san tren port nay.
+        // Kiem tra lai truoc khi restart de tranh vong lap restart vo ich.
+        waitForPredictServer(1, 0, (stillHealthy) => {
+            if (stillHealthy) {
+                predictServerReady = true;
+                console.log(`  Predict server already running on port ${PREDICT_PORT}; not restarting.`);
+                return;
+            }
+            predictRestartCount++;
+            if (predictRestartCount >= MAX_PREDICT_RESTARTS) {
+                console.error(`Predict server crashed ${MAX_PREDICT_RESTARTS} times. Giving up.`);
+                predictServerReady = false;
+                return;
+            }
+            console.error(`Predict server exited with code ${code}. Restarting (${predictRestartCount}/${MAX_PREDICT_RESTARTS}) in 3s...`);
+            predictServerReady = false;
+            setTimeout(startPredictServer, 3000);
+        });
     });
 
     console.log(`  Predict server starting on port ${PREDICT_PORT}...`);
 
-    waitForPredictServer(20, 500, (ready) => {
+    waitForPredictServer(120, 500, (ready) => {
         if (ready) {
             predictServerReady = true;
             predictRestartCount = 0;
@@ -139,6 +147,26 @@ function callPredictServer(data, callback) {
     req.end();
 }
 
+// Goi predict server, tu dong retry khi server chua san sang (dang khoi dong).
+// Tranh tra ve loi 503 ngay lap tuc khi nguoi dung bam du doan qua som.
+const PREDICT_RETRY_TIMEOUT_MS = 30000;
+const PREDICT_RETRY_INTERVAL_MS = 1000;
+
+function callPredictServerWithRetry(data, callback) {
+    const deadline = Date.now() + PREDICT_RETRY_TIMEOUT_MS;
+
+    (function attempt() {
+        callPredictServer(data, (err, result) => {
+            if (err && Date.now() < deadline) {
+                setTimeout(attempt, PREDICT_RETRY_INTERVAL_MS);
+                return;
+            }
+            callback(err, result);
+        });
+    })();
+}
+
+
 // Meta data
 app.get('/meta', (req, res) => {
     const { DISTRICTS, HUONG, PHAP_LY, CHAT_LUONG_XAY_DUNG,
@@ -172,17 +200,20 @@ app.post('/predict', (req, res) => {
         }
 
         if (!predictServerReady) {
-            return res.status(503).json({ error: 'Predict server is starting up, please try again in a few seconds' });
+            console.log('Predict server not ready yet, waiting before handling request...');
         }
 
         // Preprocess input
         const features = preprocessInput(req.body, house_type);
 
-        // Goi predict server qua HTTP
-        callPredictServer({ house_type, features }, (err, result) => {
+        // Goi predict server qua HTTP (tu dong retry neu server dang khoi dong)
+        callPredictServerWithRetry({ house_type, features }, (err, result) => {
             if (err) {
                 console.error('Predict server error:', err.message);
-                return res.status(500).json({ error: 'Prediction failed', detail: err.message });
+                return res.status(503).json({
+                    error: 'Predict server is starting up, please try again in a few seconds',
+                    detail: err.message,
+                });
             }
 
             if (result.error) {

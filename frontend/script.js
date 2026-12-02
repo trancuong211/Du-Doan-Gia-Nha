@@ -127,17 +127,32 @@ async function predict() {
   try {
     const data = getFormData();
 
-    const res = await fetch("/predict", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data),
-    });
-
+    let res;
     let result;
-    try {
-      result = await res.json();
-    } catch (err) {
-      throw new Error("Invalid response from server");
+    const maxWaitMs = 30000;
+    const startedAt = Date.now();
+    while (true) {
+      res = await fetch("/predict", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+      });
+
+      try {
+        result = await res.json();
+      } catch (err) {
+        throw new Error("Invalid response from server");
+      }
+
+      if (res.status === 503 && Date.now() - startedAt < maxWaitMs) {
+        const loadingText = loadingDiv?.querySelector("p");
+        if (loadingText) {
+          loadingText.textContent = "Server dang khoi dong, vui long doi...";
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      break;
     }
 
     if (!res.ok) {
